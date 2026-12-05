@@ -1,0 +1,34 @@
+name: miri
+on:
+  workflow_dispatch:
+    inputs:
+      repo: {description: "owner/name", required: true}
+      cmd: {description: "cargo miri command", default: "cargo miri test"}
+      minutes: {default: "60"}
+      flags: {default: "-Zmiri-many-seeds=0..8"}
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: h}
+      - run: |
+          git clone --depth 1 https://github.com/${{ inputs.repo }} t
+          rustup toolchain install nightly --component miri >/dev/null 2>&1
+          rustup default nightly; cd t; cargo miri setup >/dev/null 2>&1 || true
+      - run: |
+          cd t
+          export MIRIFLAGS='${{ inputs.flags }}'
+          timeout ${{ inputs.minutes }}m bash -c '${{ inputs.cmd }}' > ../full.txt 2>&1 || true
+          tail -200 ../full.txt > ../out.txt
+          grep -q 'test result' ../full.txt || { echo 'FAIL: miri never ran tests' | tee -a ../out.txt; exit 1; }
+      - name: encrypt results
+        if: always()
+        run: |
+          mkdir -p enc; tar czf r.tgz out.txt full.txt 2>/dev/null || tar czf r.tgz out.txt
+          sudo apt-get install -y age >/dev/null 2>&1 || true
+          age -r age1hft9yt223gd5s628tzz7t5j0y79m2waq2nf3rxtrdfwwuxcug4fsyzjhrd -o enc/r.tgz.age r.tgz
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: out-enc, path: enc/r.tgz.age, if-no-files-found: ignore}
