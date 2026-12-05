@@ -28,10 +28,11 @@ jobs:
       - run: |
           cd t
           export CC=clang CXX=clang++ CFLAGS="-fsanitize=${{ inputs.san }} -fno-omit-frame-pointer -g" CXXFLAGS="-fsanitize=${{ inputs.san }} -fno-omit-frame-pointer -g" LDFLAGS="-fsanitize=${{ inputs.san }}"
-          time bash -c '${{ inputs.build }}'
+          time bash -eo pipefail -c '${{ inputs.build }}'
       - run: |
           cd t
           timeout ${{ inputs.minutes }}m bash -c 'for i in $(seq ${{ inputs.repeat }}); do echo "== run $i"; ${{ inputs.run }}; done' 2>&1 | tee ../full.txt | tail -200 > ../out.txt; grep -h 'SUMMARY: .*Sanitizer' ../full.txt | sed 's/(BuildId.*//' | sort | uniq -c | sort -rn >> ../out.txt || true; { echo '== EXERCISED CHECK'; grep -h 'tests passed' ../full.txt | sort | uniq -c; grep -h 'tests passed' ../full.txt | grep -Eq '(^|[^0-9])(100|[89][0-9])% tests passed' && echo 'OK: suites mostly passed' || echo 'WARNING: <80% of tests passed or no ctest line; an empty race tally proves nothing'; } >> ../out.txt
+          if grep -Eq 'command not found|No such file or directory' ../full.txt && ! grep -Eq 'cov: |tests passed' ../full.txt; then echo 'FAIL: run cmd could not start (binary missing?)' | tee -a ../out.txt; exit 1; fi
       - name: encrypt results (repo is public; findings stay private)
         if: always()
         run: |
