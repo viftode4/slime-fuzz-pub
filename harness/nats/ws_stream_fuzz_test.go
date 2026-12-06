@@ -16,6 +16,7 @@ func fuzzWSServer(t testing.TB) *Server {
 	}
 	o := DefaultOptions()
 	o.NoLog = true
+	o.ServerName = "wsfuzz"
 	o.NoSystemAccount = true
 	o.Websocket.Host = "127.0.0.1"
 	o.Websocket.Port = -1
