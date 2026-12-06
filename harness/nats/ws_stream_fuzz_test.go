@@ -14,25 +14,17 @@ func fuzzWSServer(t testing.TB) *Server {
 	if fuzzWSSrv != nil {
 		return fuzzWSSrv
 	}
-	o := DefaultOptions()
-	o.NoLog = false
-	o.Debug = false
-	o.ServerName = "wsfuzz"
-	o.NoSystemAccount = true
+	o := testMQTTDefaultOptions()
+	o.NoLog = true
 	o.Websocket.Host = "127.0.0.1"
 	o.Websocket.Port = -1
 	o.Websocket.NoTLS = true
 	o.Websocket.Compression = true
-	o.Websocket.NoAuthUser = ""
-	o.MQTT.Host = "127.0.0.1"
-	o.MQTT.Port = -1
-	o.JetStream = true
 	o.StoreDir = t.TempDir()
 	s, err := NewServer(o)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.ConfigureLogger()
 	go s.Start()
 	if !s.ReadyForConnections(10 * time.Second) {
 		t.Fatal("not ready")
