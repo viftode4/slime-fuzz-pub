@@ -59,7 +59,14 @@ int main(){
 EOF
 $CC -O0 -I. /tmp/gen_seeds.c -o /tmp/gen_seeds -lpthread -ldl -lm
 /tmp/gen_seeds
-cp /tmp/c1.bin /tmp/c2.bin /tmp/c3.bin corp/ 2>/dev/null || true
-printf 'x' > corp/one_byte
+# harness.c's data[0] is a selector (sel%5 picks apply/invert/concat/changegroup x1/x2);
+# prefix each changeset with every selector byte so the corpus deliberately seeds all
+# 5 code paths with valid changeset bodies, instead of leaving it to each file's byte 0.
+for c in c1 c2 c3; do
+  for sel in 0 1 2 3 4; do
+    { printf "$(printf '\\x%02x' $sel)"; cat /tmp/$c.bin; } > corp/${c}_sel${sel}
+  done
+done
+printf '\x00x' > corp/one_byte
 printf '' > corp/empty
 n=$(ls corp | wc -l); echo seeds=$n; [ $n -ge 3 ] || { echo "FAIL: <3 seeds"; exit 1; }
