@@ -10,4 +10,5 @@ mkdir -p corp
 curl -sfL $B/seed_fts5.db -o corp/seed_fts5.db
 curl -sfL $B/seed_mixed_fts5.db -o corp/seed_mixed_fts5.db
 curl -sfL $B/seed_rtree.db -o corp/seed_rtree.db
+for f in seed_fts5_contentless seed_fts5_detailcol_tokendata seed_fts5_detailnone_prefix seed_fts5_extcontent_merge seed_geopoly seed_rtree_deep_aux seed_rtree_i32; do curl -sfL $B/$f.db -o corp/$f.db; done
 n=$(ls corp | wc -l); echo seeds=$n; [ "$n" -ge 3 ] || { echo "FAIL: <3 seeds"; exit 1; }
