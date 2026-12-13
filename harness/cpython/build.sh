@@ -1,4 +1,4 @@
-set -eo pipefail
+set -eo pipefail -x
 B=https://raw.githubusercontent.com/viftode4/slime-fuzz-pub/main/harness/cpython
 curl -sfL $B/codec_fuzz.c -o codec_fuzz.c
 # --with-address-sanitizer (not just -fsanitize=address in CFLAGS) matters here:
@@ -9,10 +9,19 @@ curl -sfL $B/codec_fuzz.c -o codec_fuzz.c
 ./configure --prefix=$PWD/out --with-address-sanitizer \
   --with-undefined-behavior-sanitizer --without-ensurepip CC=$CC CXX=$CXX
 make -j"$(nproc)" altinstall
+echo "ALTINSTALL_DONE rc=$?"
 PYCFG=$(ls out/bin/python3.*-config | head -1)
-$CC $CFLAGS -DPy_BUILD_CORE_MODULE $($PYCFG --cflags) -c codec_fuzz.c \
+echo "PYCFG=[$PYCFG]"
+# $CFLAGS only carries -fsanitize=address,undefined (set by the workflow for
+# the whole build step, including CPython's own interpreter build); it does
+# NOT include -fsanitize=fuzzer, so without an explicit coverage flag here
+# codec_fuzz.o would link fine but carry zero sancov guards (a vacuous-run
+# harness bug caught by the check below on the previous attempt).
+$CC $CFLAGS -fsanitize=fuzzer-no-link -DPy_BUILD_CORE_MODULE $($PYCFG --cflags) -c codec_fuzz.c \
   -o codec_fuzz.o -Wno-unused-function
+echo "COMPILE_DONE"
 $CXX $CXXFLAGS -fsanitize=fuzzer -rdynamic codec_fuzz.o -o codec_fuzz \
   $LIB_FUZZING_ENGINE $($PYCFG --ldflags --embed)
+echo "LINK_DONE"
 nm codec_fuzz.o | grep -ci sancov | tee /tmp/ncov
 [ "$(cat /tmp/ncov)" -gt 0 ] || { echo "FAIL: codec_fuzz.o not coverage-instrumented"; exit 1; }
