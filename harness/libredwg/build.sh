@@ -1,0 +1,13 @@
+set -eo pipefail -x
+sudo apt-get update >/dev/null 2>&1; sudo apt-get install -y autoconf automake libtool texinfo swig python3-dev libpcre2-dev gperf 2>&1 | tail -2
+sh autogen.sh >/dev/null 2>&1 || true
+./configure --disable-shared --disable-bindings --disable-docs --enable-release=no >cfg.log 2>&1 || { tail -30 cfg.log; exit 1; }
+make -C src -j4 2>&1 | tail -5
+ls src/.libs/*.a src/*.la 2>&1 | head
+cd examples
+clang $CFLAGS -DHAVE_ASAN -fsanitize=fuzzer,address,undefined -I../include -I../src -I.. -I../jsmn llvmfuzz.c ../src/.libs/libredwg.a ../src/bits.o ../src/codepages.o -lm -o ../../llvmfuzz_bin 2>&1 | tail -20 || true
+cd ..
+ls -la ../llvmfuzz_bin
+mkdir -p corp; find test/test-data -type f \( -name "*.dwg" -o -name "*.dxf" -o -name "*.json" \) -size -200k | head -150 | xargs -I{} cp {} corp/ 2>/dev/null || true
+cp ../llvmfuzz_bin ./llvmfuzz
+ls corp | wc -l
