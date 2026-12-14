@@ -4,7 +4,7 @@ seeds=[open(f,'rb').read() for f in glob.glob('keepalived/doc/samples/*.conf')+g
 seeds=[s for s in seeds if s]
 print('seeds',len(seeds),flush=True)
 toks=[b'{',b'}',b'!',b'#',b'\n',b'"',b'include ',b' 0',b' 4294967296',b'-1',b' ::',b'/',b'\\\n',b'@',b'$',b'%s',b'virtual_server',b'vrrp_instance',b'track_script',b'[',b']',b'\x00']
-os.makedirs(out,exist_ok=True); end=time.time()+dur; n=0; bad=0
+os.makedirs(out,exist_ok=True); end=time.time()+dur; n=0; bad=0; seen=set()
 env=dict(os.environ,ASAN_OPTIONS='detect_leaks=0:abort_on_error=0:exitcode=99',UBSAN_OPTIONS='print_stacktrace=1')
 while time.time()<end:
     d=bytearray(random.choice(seeds))
@@ -21,11 +21,16 @@ while time.time()<end:
     n+=1
     if r is not None:
         rc=r.returncode; txt=r.stderr+r.stdout
-        crash = rc in (99,-11,-6,-7,-4) or b'runtime error' in txt or b'AddressSanitizer' in txt
+        import re
+        sums=set(re.findall(rb'SUMMARY: \w+: [^\n]*',txt))
+        sums={x for x in sums if b'check_parser.c:970' not in x}
+        new=sums-seen
+        crash = (rc in (99,-11,-6,-7,-4) and not (rc==99 and not sums)) or bool(new)
+        seen|=sums
     else: crash=True
     if crash and bad<50:
         bad+=1; shutil.copy(f,'%s/crash-%s-%d.conf'%(out,sys.argv[1],bad))
         open('%s/crash-%s-%d.txt'%(out,sys.argv[1],bad),'wb').write((txt if r else b'timeout')[-3000:])
         print('CRASH',rc,bad,flush=True)
-        if bad<=2: print((txt if r else b'timeout')[-1500:].decode('latin1'),flush=True)
+        if bad<=40: print((txt if r else b'timeout')[-1500:].decode('latin1'),flush=True)
 print('done runs',n,'crashes',bad)
