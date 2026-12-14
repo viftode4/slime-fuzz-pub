@@ -24,18 +24,26 @@ find /tmp/pr-seeds -iname '*.pdf' -not -path '*/TechDocs/*' -exec cp -t corp/ {}
 sudo apt-get update -qq
 sudo apt-get install -y -qq libfreetype-dev libfontconfig-dev libxml2-dev libjpeg-dev libpng-dev libtiff-dev >/dev/null
 
+# fuzz.yml's flags make UBSan findings as fatal as ASan ones. A trivial, real
+# UB (null-pointer memcpy(dst, NULL, 0) in PdfArray::reallocate on an empty
+# array - PdfArray.cpp:513, reproduced locally 14 Dec) aborts the fuzzer on
+# one of the very first seed files, every run, before it gets anywhere near
+# a memory-safety bug. Keep ASan fatal, let UBSan log-and-continue, so a run
+# can actually use its time budget instead of dying in its first few iterations.
+RECOVER_FLAGS="-fsanitize-recover=undefined -fno-sanitize-recover=address"
+
 mkdir -p build
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DPODOFO_BUILD_TEST=OFF -DPODOFO_BUILD_EXAMPLES=OFF \
   -DPODOFO_BUILD_STATIC=TRUE \
   -DCMAKE_C_COMPILER=$CC -DCMAKE_CXX_COMPILER=$CXX \
-  -DCMAKE_C_FLAGS="$CFLAGS -fsanitize=fuzzer-no-link" -DCMAKE_CXX_FLAGS="$CXXFLAGS -fsanitize=fuzzer-no-link"
+  -DCMAKE_C_FLAGS="$CFLAGS $RECOVER_FLAGS -fsanitize=fuzzer-no-link" -DCMAKE_CXX_FLAGS="$CXXFLAGS $RECOVER_FLAGS -fsanitize=fuzzer-no-link"
 cmake --build build -j"$(nproc)" --target podofo_static
 echo BUILD_DONE
 
-$CXX -std=c++17 $CXXFLAGS -fsanitize=fuzzer-no-link \
+$CXX -std=c++17 $CXXFLAGS $RECOVER_FLAGS -fsanitize=fuzzer-no-link \
   -Isrc -Ibuild/src/podofo/podofo/auxiliary \
   -c podofo_fuzz.cc -o pf.o
-$CXX $CXXFLAGS -fsanitize=fuzzer pf.o \
+$CXX $CXXFLAGS $RECOVER_FLAGS -fsanitize=fuzzer pf.o \
   -Wl,--start-group build/target/libpodofo.a build/target/libpodofo_private.a build/target/libpodofo_3rdparty.a -Wl,--end-group \
   -lcrypto -lssl -lz -ljpeg -lpng -ltiff -lfreetype -lfontconfig -lxml2 -lpthread \
   -o podofo_fuzzer
