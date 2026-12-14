@@ -2,7 +2,7 @@
 # run inside radare2 checkout (CFLAGS/CC from fuzz.yml). builds r2 with sanitizers + asmfuzz
 set -eo pipefail
 H=$(dirname "$(readlink -f "$0")")
-export CC=clang CXX=clang++ CFLAGS="$CFLAGS -fno-sanitize=function"
+export CC=clang CXX=clang++ CFLAGS="$CFLAGS -fno-sanitize=function -fsanitize=fuzzer-no-link" LDFLAGS="$LDFLAGS -fsanitize=fuzzer-no-link"
 ./configure --prefix=$PWD/inst >/dev/null 2>&1 || ./configure --prefix=$PWD/inst | tail -5
 make -j4 CC=clang 2>&1 | tail -3
 make install >/dev/null 2>&1
