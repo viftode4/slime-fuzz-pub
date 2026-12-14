@@ -5,7 +5,8 @@ int LLVMFuzzerInitialize(int *c, char ***v) {
 	r_sys_clearenv (); r_sandbox_enable (true); r_sandbox_grain (R_SANDBOX_GRAIN_NONE); r_log_set_quiet (true);
 	core = r_core_new ();
 	r_core_cmd0 (core, "e scr.interactive=false"); r_core_cmd0 (core, "e scr.color=0"); r_core_cmd0 (core, "e cfg.sandbox=true");
-	char *l = r_core_cmd_str (core, "e asm.arch=?");
+	char *l = r_core_cmd_str (core, "Laq");
+	fprintf (stderr, "Laq raw: %.300s\n", l? l: "(null)");
 	char *p = l, *e;
 	while (p && *p) {
 		e = strchr (p, '\n'); if (e) *e = 0;
