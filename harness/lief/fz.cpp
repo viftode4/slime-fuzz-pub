@@ -17,7 +17,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t*d,size_t n){
     for(auto&x:e->notes()) (void)x.name();
     for(auto&x:e->dynamic_symbols()) (void)x.name();
     for(auto&x:e->dynamic_relocations()) (void)x.address();
-    auto ft=e->header().file_type(); using FT=LIEF::ELF::Header::FILE_TYPE; if(ft==FT::EXEC||ft==FT::DYN||ft==FT::REL){ std::ostringstream os; e->write(os);}
+    auto ft=e->header().file_type(); using FT=LIEF::ELF::Header::FILE_TYPE; bool ok=true; for(auto&x:e->segments()) if(x.content().size()<x.physical_size()) ok=false; /* GHSA-fg6v-7w69-xjxm */
+    if(ok&&(ft==FT::EXEC||ft==FT::DYN||ft==FT::REL)){ std::ostringstream os; e->write(os);}
+  } else if(auto*m=dynamic_cast<LIEF::MachO::Binary*>(b.get())){
+    std::ostringstream os; m->write(os);
   } else if(auto*p=dynamic_cast<LIEF::PE::Binary*>(b.get())){
     for(auto&x:p->imports()) (void)x.name();
     p->has_exports(); p->resources();
