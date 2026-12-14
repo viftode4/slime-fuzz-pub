@@ -76,7 +76,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         if(u8(&r)&1) curl_mime_type(p, str(&r, buf, sizeof buf));
         struct curl_slist *l = NULL; int n = u8(&r) % 3;
         for(int j = 0; j < n; j++) l = curl_slist_append(l, str(&r, buf, sizeof buf));
-        curl_mime_headers(p, l, u8(&r)&1);
+        { int own = u8(&r)&1; curl_mime_headers(p, l, own); if(!own) curl_slist_free_all(l); }
         if(u8(&r)&1) curl_mime_subparts(curl_mime_addpart(mime), curl_mime_init(h)) ;
       }
       curl_easy_setopt(h, CURLOPT_MIMEPOST, mime);
