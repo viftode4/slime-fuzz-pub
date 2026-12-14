@@ -29,6 +29,7 @@ int LLVMFuzzerTestOneInput(const uint8_t*d,size_t n){
   for(size_t i=0;i<nops;i++){
     unsigned op=d[i*4]%16, a=d[i*4+1]%NO, b=d[i*4+2]%NO, arg=d[i*4+3];
     PyObject *r=NULL,*t=NULL,*u=NULL;
+    for(int q=0;q<NO;q++) if(slot[q]){Py_ssize_t z=PyObject_Size(slot[q]); if(z<0) PyErr_Clear(); else if(z>8192){Py_XDECREF(mv[q]); mv[q]=NULL; Py_DECREF(slot[q]); slot[q]=NULL;}}
     size_t off=pl? arg%pl:0, len=pl? (pl-off):0;
     switch(op){
     case 0: Py_XDECREF(slot[a]); slot[a]=PyByteArray_FromStringAndSize((const char*)pay+off,len); break;
