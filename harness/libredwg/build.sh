@@ -5,7 +5,8 @@ sh autogen.sh >/dev/null 2>&1 || true
 free -g | head -2; make -C src -j2 CFLAGS="-O1 -g -fsanitize=address -fno-omit-frame-pointer" > mk.log 2>&1 || { tail -30 mk.log; exit 1; }; tail -3 mk.log
 ls src/.libs/*.a src/*.la 2>&1 | head
 cd examples
-clang $CFLAGS -DHAVE_ASAN -fsanitize=fuzzer,address,undefined -I../include -I../src -I.. -I../jsmn llvmfuzz.c ../src/.libs/libredwg.a ../src/bits.o ../src/codepages.o -lm -o ../../llvmfuzz_bin 2>&1 | tail -20 || true
+sed -i "s/{ NULL, 0, 0, 0, 0, 0, 0, NULL, 0 }/{0}/" llvmfuzz.c
+clang $CFLAGS -Wno-int-conversion -DHAVE_ASAN -fsanitize=fuzzer,address,undefined -I../include -I../src -I.. -I../jsmn llvmfuzz.c ../src/.libs/libredwg.a ../src/bits.o ../src/codepages.o -lm -o ../../llvmfuzz_bin 2>&1 | tail -20 || true
 cd ..
 ls -la ../llvmfuzz_bin
 mkdir -p corp; find test/test-data -type f \( -name "*.dwg" -o -name "*.dxf" -o -name "*.json" \) -size -200k | head -150 | xargs -I{} cp {} corp/ 2>/dev/null || true
