@@ -8,6 +8,7 @@
 #define NO 6
 static PyObject *mods[8];
 static const char *MN[] = {"io","array","zlib","bz2","lzma","struct"};
+static PyObject *sl(long a,long b){PyObject*x=PyLong_FromLong(a),*y=b>=0?PyLong_FromLong(b):(Py_INCREF(Py_None),Py_None);PyObject*r=PySlice_New(x,y,NULL);Py_DECREF(x);Py_DECREF(y);return r;}
 static PyObject *call(PyObject *o, const char *m, PyObject *a, PyObject *b){
   if(!o) return NULL;
   PyObject *f=PyObject_GetAttrString(o,m); if(!f) return NULL;
@@ -37,8 +38,8 @@ int LLVMFuzzerTestOneInput(const uint8_t*d,size_t n){
     case 4: if(slot[a]){t=PyBytes_FromStringAndSize((const char*)pay+off,len); r=call(slot[a],"extend",t,NULL); if(!r){PyErr_Clear(); r=call(slot[a],"write",t,NULL);} Py_XDECREF(t);} break;
     case 5: if(slot[a]){t=PyLong_FromLong((long)arg-64); r=call(slot[a],"read",t,NULL); if(!r){PyErr_Clear(); r=call(slot[a],"pop",t,NULL);} Py_XDECREF(t);} break;
     case 6: if(slot[a]) r=call(slot[a],"clear",NULL,NULL); break;
-    case 7: if(mv[a]&&mv[b]){ if(PyObject_SetItem(mv[a],PySlice_New(PyLong_FromLong(arg%16),NULL,NULL),mv[b])<0) PyErr_Clear(); } break;
-    case 8: if(slot[a]&&slot[b]){ if(PyObject_SetItem(slot[a],PySlice_New(PyLong_FromLong(arg%8),PyLong_FromLong(arg%24),NULL),slot[b])<0) PyErr_Clear(); } break;
+    case 7: if(mv[a]&&mv[b]){ PyObject*k=sl(arg%16,-1); if(PyObject_SetItem(mv[a],k,mv[b])<0) PyErr_Clear(); Py_DECREF(k); } break;
+    case 8: if(slot[a]&&slot[b]){ PyObject*k=sl(arg%8,arg%24); if(PyObject_SetItem(slot[a],k,slot[b])<0) PyErr_Clear(); Py_DECREF(k); } break;
     case 9: if(slot[a]){t=PyBytes_FromStringAndSize((const char*)pay+off,len); r=call(mods[2],"decompressobj",NULL,NULL); if(r){u=call(r,"decompress",t,NULL); Py_XDECREF(u);} Py_XDECREF(t);} break;
     case 10: if(slot[a]){ r=call(mods[3],"BZ2Decompressor",NULL,NULL); if(r){t=PyBytes_FromStringAndSize((const char*)pay+off,len); u=call(r,"decompress",t,NULL); Py_XDECREF(u); Py_XDECREF(t);} } break;
     case 11: if(slot[a]){ r=call(mods[4],"LZMADecompressor",NULL,NULL); if(r){t=PyBytes_FromStringAndSize((const char*)pay+off,len); u=call(r,"decompress",t,NULL); Py_XDECREF(u); Py_XDECREF(t);} } break;
