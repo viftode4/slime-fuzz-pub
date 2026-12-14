@@ -6,7 +6,7 @@ curl -sfL $B/codec_fuzz.c -o codec_fuzz.c
 # through the small-object allocator instead of every allocation being masked
 # by pymalloc's own arenas. Same for the UBSan flag. --without-ensurepip
 # skips a slow, irrelevant pip bootstrap during `make altinstall`.
-./configure --prefix=$PWD/out --with-address-sanitizer \
+CFLAGS="$CFLAGS -fsanitize=fuzzer-no-link" LDFLAGS="$LDFLAGS" ./configure --prefix=$PWD/out --with-address-sanitizer \
   --with-undefined-behavior-sanitizer --without-ensurepip CC=$CC CXX=$CXX
 make -j"$(nproc)" altinstall
 echo "ALTINSTALL_DONE rc=$?"
@@ -14,6 +14,7 @@ PYCFG=$(ls out/bin/python3.*-config | head -1)
 echo "PYCFG=[$PYCFG]"
 # $CFLAGS only carries -fsanitize=address,undefined (set by the workflow for
 # the whole build step, including CPython's own interpreter build); it does
+# (NOTE: CPython itself is now built with fuzzer-no-link too, so libpython has sancov guards; before, cov was harness-only = blind)
 # NOT include -fsanitize=fuzzer, so without an explicit coverage flag here
 # codec_fuzz.o would link fine but carry zero sancov guards (a vacuous-run
 # harness bug caught by the check below on the previous attempt).

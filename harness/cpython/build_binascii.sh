@@ -1,7 +1,7 @@
 set -eo pipefail -x
 B=https://raw.githubusercontent.com/viftode4/slime-fuzz-pub/main/harness/cpython
 curl -sfL $B/binascii_fuzz.c -o binascii_fuzz.c
-./configure --prefix=$PWD/out --with-address-sanitizer \
+CFLAGS="$CFLAGS -fsanitize=fuzzer-no-link" LDFLAGS="$LDFLAGS" ./configure --prefix=$PWD/out --with-address-sanitizer \
   --with-undefined-behavior-sanitizer --without-ensurepip CC=$CC CXX=$CXX
 make -j"$(nproc)" altinstall
 echo "ALTINSTALL_DONE rc=$?"
