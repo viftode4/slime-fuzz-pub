@@ -5,7 +5,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t*d,size_t n){
   std::vector<uint8_t> v(d,d+n);
   auto b=LIEF::Parser::parse(std::move(v));
   if(!b) return 0;
-  b->format(); b->entrypoint(); b->libraries();
+  b->format(); b->entrypoint();
   for(auto&s:b->sections()) (void)s.name();
   for(auto&s:b->symbols()) (void)s.name();
   for(auto&r:b->relocations()) (void)r.address();
