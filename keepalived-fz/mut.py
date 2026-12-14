@@ -27,4 +27,5 @@ while time.time()<end:
         bad+=1; shutil.copy(f,'%s/crash-%s-%d.conf'%(out,sys.argv[1],bad))
         open('%s/crash-%s-%d.txt'%(out,sys.argv[1],bad),'wb').write((txt if r else b'timeout')[-3000:])
         print('CRASH',rc,bad,flush=True)
+        if bad<=2: print((txt if r else b'timeout')[-1500:].decode('latin1'),flush=True)
 print('done runs',n,'crashes',bad)
