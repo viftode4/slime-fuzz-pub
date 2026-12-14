@@ -21,6 +21,9 @@ git clone --depth 1 https://github.com/podofo/podofo-resources /tmp/pr-seeds
 mkdir -p corp
 find /tmp/pr-seeds -iname '*.pdf' -not -path '*/TechDocs/*' -exec cp -t corp/ {} +
 
+sudo apt-get update -qq
+sudo apt-get install -y -qq libfreetype-dev libfontconfig-dev libxml2-dev libjpeg-dev libpng-dev libtiff-dev >/dev/null
+
 mkdir -p build
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DPODOFO_BUILD_TEST=OFF -DPODOFO_BUILD_EXAMPLES=OFF \
   -DPODOFO_BUILD_STATIC=TRUE \
@@ -34,7 +37,7 @@ $CXX -std=c++17 $CXXFLAGS -fsanitize=fuzzer-no-link \
   -c podofo_fuzz.cc -o pf.o
 $CXX $CXXFLAGS -fsanitize=fuzzer pf.o \
   -Wl,--start-group build/target/libpodofo.a build/target/libpodofo_private.a build/target/libpodofo_3rdparty.a -Wl,--end-group \
-  -lcrypto -lssl -lz -ljpeg -lpng -lfreetype -lfontconfig -lxml2 -lpthread \
+  -lcrypto -lssl -lz -ljpeg -lpng -ltiff -lfreetype -lfontconfig -lxml2 -lpthread \
   -o podofo_fuzzer
 nm pf.o | grep -ci sancov | tee /tmp/ncov
 [ "$(cat /tmp/ncov)" -gt 0 ]
