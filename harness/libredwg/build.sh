@@ -6,7 +6,7 @@ free -g | head -2; make -C src -j2 CFLAGS="-O1 -g -fsanitize=address -fno-omit-f
 ls src/.libs/*.a src/*.la 2>&1 | head
 cd examples
 sed -i "s/{ NULL, 0, 0, 0, 0, 0, 0, NULL, 0 }/{0}/" llvmfuzz.c
-clang $CFLAGS -Wno-int-conversion -DHAVE_ASAN -fsanitize=fuzzer,address,undefined -I../include -I../src -I.. -I../jsmn llvmfuzz.c ../src/.libs/libredwg.a ../src/bits.o ../src/codepages.o -lm -o ../../llvmfuzz_bin 2>&1 | tail -20 || true
+clang $CFLAGS -Wno-int-conversion -DHAVE_ASAN -fsanitize=fuzzer,address,undefined -I../include -I../src -I.. -I../jsmn llvmfuzz.c ../src/.libs/libredwg.a -lm -lpcre2-8 -o ../../llvmfuzz_bin > ../lk.log 2>&1 || { ls ../src/.libs | head -20; grep -E "undefined|cannot find|error" ../lk.log | sort | uniq | head -30; exit 1; }
 cd ..
 ls -la ../llvmfuzz_bin
 mkdir -p corp; find test/test-data -type f \( -name "*.dwg" -o -name "*.dxf" -o -name "*.json" \) -size -200k | head -150 | xargs -I{} cp {} corp/ 2>/dev/null || true
