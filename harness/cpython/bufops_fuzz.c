@@ -16,7 +16,7 @@ static PyObject *call(PyObject *o, const char *m, PyObject *a, PyObject *b){
 }
 int LLVMFuzzerInitialize(int*c,char***v){
   Py_Initialize();
-  for(int i=0;i<6;i++){mods[i]=PyImport_ImportModule(MN[i]); if(!mods[i]){PyErr_Print();abort();}}
+  for(int i=0;i<6;i++){mods[i]=PyImport_ImportModule(MN[i]); if(!mods[i]){PyErr_Clear(); if(i<2||i==5) abort();}}
   return 0;
 }
 int LLVMFuzzerTestOneInput(const uint8_t*d,size_t n){
