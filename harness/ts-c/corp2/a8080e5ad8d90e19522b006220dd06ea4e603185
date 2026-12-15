@@ -1,0 +1,646 @@
+#include "tree_sitter/api.h"
+#include "./parser.h"
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef TREE_SITTER_FEATURE_WASM
+
+#include "./alloc.h"
+#include "./array.h"
+#include "./atomic.h"
+#include "./language.h"
+#include "./lexer.h"
+#include "./wasm-stdlib/external_scanner_stdlib.h"
+#include "./wasm_store.h"
+
+#include <string.h>
+#include <wasm.h>
+#include <wasmtime.h>
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4100)
+#elif defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#endif
+
+#define array_len(a) (sizeof(a) / sizeof(a[0]))
+
+// The following symbols from the C and C++ standard libraries are available
+// for external scanners to use.
+const char *STDLIB_SYMBOLS[] = {
+  #include "./wasm-stdlib/imports.txt"
+};
+
+// The contents of the `dylink.0` custom section of a Wasm module,
+// as specified by the current WebAssembly dynamic linking ABI proposal.
+typedef struct {
+  uint32_t memory_size;
+  uint32_t memory_align;
+  uint32_t table_size;
+  uint32_t table_align;
+} WasmDylinkInfo;
+
+// WasmLanguageId - A pointer used to identify a language. This language id is
+// reference-counted, so that its ownership can be shared between the language
+// itself and the instances of the language that are held in Wasm stores.
+typedef struct {
+  volatile uint32_t ref_count;
+  volatile uint32_t is_language_deleted;
+} WasmLanguageId;
+
+// TSWasmLanguage - A reference-counted language loaded from a Wasm module.
+// This data is read-only and does not reference a particular Wasm store, so it
+// can be shared by all users of the language.
+typedef struct {
+  TSLanguage language;
+  volatile uint32_t ref_count;
+  WasmLanguageId *language_id;
+  wasmtime_module_t *module;
+  const char *name;
+  char *symbol_name_buffer;
+  char *field_name_buffer;
+  WasmDylinkInfo dylink_info;
+} TSWasmLanguage;
+
+static inline TSWasmLanguage *ts_language__wasm_language(const TSLanguage *self) {
+  return (TSWasmLanguage *)((char *)self - offsetof(TSWasmLanguage, language));
+}
+
+// LanguageWasmInstance - Additional data associated with an instantiation of
+// a `TSLanguage` in a particular Wasm store. The Wasm store holds one of
+// these structs for each language that it has instantiated.
+typedef struct {
+  WasmLanguageId *language_id;
+  wasmtime_instance_t instance;
+  int32_t external_states_address;
+  wasmtime_func_t lex_main_fn;
+  wasmtime_func_t lex_keyword_fn;
+  wasmtime_func_t scanner_create_fn;
+  wasmtime_func_t scanner_destroy_fn;
+  wasmtime_func_t scanner_serialize_fn;
+  wasmtime_func_t scanner_deserialize_fn;
+  wasmtime_func_t scanner_scan_fn;
+} LanguageWasmInstance;
+
+typedef struct {
+  wasmtime_func_t reset_heap;
+  wasmtime_func_t vsnprintf;
+  wasmtime_func_t proc_exit;
+  wasmtime_func_t abort;
+  wasmtime_func_t assert_fail;
+  wasmtime_func_t notify_memory_growth;
+  wasmtime_func_t debug_message;
+  wasmtime_func_t at_exit;
+  wasmtime_func_t args_get;
+  wasmtime_func_t args_sizes_get;
+} BuiltinFunctionIndices;
+
+// TSWasmStore - A struct that allows a given `Parser` to use Wasm-backed
+// languages. This struct is mutable, and can only be used by one parser at a
+// time.
+struct TSWasmStore {
+  wasm_engine_t *engine;
+  wasmtime_store_t *store;
+  wasmtime_table_t function_table;
+  wasmtime_memory_t memory;
+  TSLexer *current_lexer;
+  LanguageWasmInstance *current_instance;
+  Array(LanguageWasmInstance) language_instances;
+  uint32_t current_memory_offset;
+  uint32_t current_function_table_offset;
+  wasmtime_func_t *stdlib_fn_indices;
+  BuiltinFunctionIndices builtin_fn_indices;
+  wasmtime_global_t stack_pointer_global;
+  wasm_globaltype_t *const_i32_type;
+  bool has_error;
+  uint32_t lexer_address;
+};
+
+typedef Array(char) StringData;
+
+// LanguageInWasmMemory - The memory layout of a `TSLanguage` when compiled to
+// wasm32. This is used to copy static language data out of the Wasm memory.
+typedef struct {
+  uint32_t abi_version;
+  uint32_t symbol_count;
+  uint32_t alias_count;
+  uint32_t token_count;
+  uint32_t external_token_count;
+  uint32_t state_count;
+  uint32_t large_state_count;
+  uint32_t production_id_count;
+  uint32_t field_count;
+  uint16_t max_alias_sequence_length;
+  int32_t parse_table;
+  int32_t small_parse_table;
+  int32_t small_parse_table_map;
+  int32_t parse_actions;
+  int32_t symbol_names;
+  int32_t field_names;
+  int32_t field_map_slices;
+  int32_t field_map_entries;
+  int32_t symbol_metadata;
+  int32_t public_symbol_map;
+  int32_t alias_map;
+  int32_t alias_sequences;
+  int32_t lex_modes;
+  int32_t lex_fn;
+  int32_t keyword_lex_fn;
+  TSSymbol keyword_capture_token;
+  struct {
+    int32_t states;
+    int32_t symbol_map;
+    int32_t create;
+    int32_t destroy;
+    int32_t scan;
+    int32_t serialize;
+    int32_t deserialize;
+  } external_scanner;
+  int32_t primary_state_ids;
+  int32_t name;
+  int32_t reserved_words;
+  uint16_t max_reserved_word_set_size;
+  uint32_t supertype_count;
+  int32_t supertype_symbols;
+  int32_t supertype_map_slices;
+  int32_t supertype_map_entries;
+  TSLanguageMetadata metadata;
+} LanguageInWasmMemory;
+
+// LexerInWasmMemory - The memory layout of a `TSLexer` when compiled to wasm32.
+// This is used to copy mutable lexing state in and out of the Wasm memory.
+typedef struct {
+  int32_t lookahead;
+  TSSymbol result_symbol;
+  int32_t advance;
+  int32_t mark_end;
+  int32_t get_column;
+  int32_t is_at_included_range_start;
+  int32_t eof;
+  int32_t log;
+} LexerInWasmMemory;
+
+_Static_assert(
+  (sizeof(LexerInWasmMemory) - offsetof(LexerInWasmMemory, advance)) / sizeof(int32_t) ==
+  (sizeof(TSLexer) - offsetof(TSLexer, advance)) / sizeof(void (*)(void)),
+  "LexerInWasmMemory must have a field for each function in TSLexer"
+);
+
+// Linear memory layout:
+// [ <-- stack | stdlib statics | lexer | language statics --> | serialization_buffer | heap --> ]
+#define MAX_MEMORY_SIZE (128 * 1024 * 1024 / MEMORY_PAGE_SIZE)
+
+static uint32_t ts_wasm_store__heap_address(TSWasmStore *self) {
+  return self->current_memory_offset + TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
+}
+
+static uint32_t ts_wasm_store__serialization_buffer_address(TSWasmStore *self) {
+  return self->current_memory_offset;
+}
+
+/************************
+ * WasmDylinkMemoryInfo
+ ***********************/
+
+typedef struct {
+  const uint8_t *data;
+  size_t offset;
+  size_t size;
+} WasmReader;
+
+static bool wasm_reader__read_u8(WasmReader *reader, uint8_t *result) {
+  if (reader->offset >= reader->size) return false;
+  *result = reader->data[reader->offset++];
+  return true;
+}
+
+static bool wasm_reader__read_uleb128(WasmReader *reader, uint32_t *result) {
+  uint32_t value = 0;
+  for (uint32_t shift = 0; shift < 32; shift += 7) {
+    uint8_t byte;
+    if (!wasm_reader__read_u8(reader, &byte)) return false;
+    if (shift == 28 && (byte & 0xf0) != 0) return false;
+    value |= (uint32_t)(byte & 0x7f) << shift;
+    if ((byte & 0x80) == 0) {
+      *result = value;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool wasm_dylink_info__parse(
+  const uint8_t *bytes,
+  size_t length,
+  WasmDylinkInfo *info
+) {
+  const uint8_t WASM_MAGIC_NUMBER[4] = {0, 'a', 's', 'm'};
+  const uint8_t WASM_VERSION[4] = {1, 0, 0, 0};
+  const uint8_t WASM_CUSTOM_SECTION = 0x0;
+  const uint8_t WASM_DYLINK_MEM_INFO = 0x1;
+
+  if (length < 8) return false;
+  if (memcmp(bytes, WASM_MAGIC_NUMBER, 4) != 0) return false;
+  if (memcmp(bytes + 4, WASM_VERSION, 4) != 0) return false;
+
+  WasmReader reader = {
+    .data = bytes,
+    .offset = 8,
+    .size = length,
+  };
+
+  while (reader.offset < reader.size) {
+    uint8_t section_id;
+    uint32_t section_length;
+    if (
+      !wasm_reader__read_u8(&reader, &section_id) ||
+      !wasm_reader__read_uleb128(&reader, &section_length) ||
+      section_length > reader.size - reader.offset
+    ) return false;
+    size_t section_end = reader.offset + section_length;
+
+    if (section_id == WASM_CUSTOM_SECTION) {
+      size_t previous_size = reader.size;
+      reader.size = section_end;
+      uint32_t name_length;
+      if (
+        !wasm_reader__read_uleb128(&reader, &name_length) ||
+        name_length > reader.size - reader.offset
+      ) return false;
+      size_t name_end = reader.offset + name_length;
+
+      if (name_length == 8 && memcmp(&reader.data[reader.offset], "dylink.0", 8) == 0) {
+        reader.offset = name_end;
+        while (reader.offset < section_end) {
+          uint8_t subsection_type;
+          uint32_t subsection_size;
+          if (
+            !wasm_reader__read_u8(&reader, &subsection_type) ||
+            !wasm_reader__read_uleb128(&reader, &subsection_size) ||
+            subsection_size > section_end - reader.offset
+          ) return false;
+          size_t subsection_end = reader.offset + subsection_size;
+          if (subsection_type == WASM_DYLINK_MEM_INFO) {
+            reader.size = subsection_end;
+            if (
+              !wasm_reader__read_uleb128(&reader, &info->memory_size) ||
+              !wasm_reader__read_uleb128(&reader, &info->memory_align) ||
+              !wasm_reader__read_uleb128(&reader, &info->table_size) ||
+              !wasm_reader__read_uleb128(&reader, &info->table_align) ||
+              reader.offset != subsection_end
+            ) return false;
+            return true;
+          }
+          reader.offset = subsection_end;
+        }
+      }
+      reader.size = previous_size;
+    }
+    reader.offset = section_end;
+  }
+  return false;
+}
+
+/*******************************************
+ * Native callbacks exposed to Wasm modules
+ *******************************************/
+
+static wasm_trap_t *callback__abort(
+  void *env,
+  wasmtime_caller_t* caller,
+  wasmtime_val_raw_t *args_and_results,
+  size_t args_and_results_len
+) {
+  return wasmtime_trap_new("Wasm module called abort", 24);
+}
+
+static wasm_trap_t *callback__debug_message(
+  void *env,
+  wasmtime_caller_t* caller,
+  wasmtime_val_raw_t *args_and_results,
+  size_t args_and_results_len
+) {
+  wasmtime_context_t *context = wasmtime_caller_context(caller);
+  TSWasmStore *store = env;
+  ts_assert(args_and_results_len == 2);
+  uint32_t string_address = args_and_results[0].i32;
+  uint32_t value = args_and_results[1].i32;
+  uint8_t *memory = wasmtime_memory_data(context, &store->mestination, last);
+    } else {
+      break;
+    }
+  }
+  ts_subtree_array_reverse(destination);
+}
+
+void ts_subtree_array_reverse(SubtreeArray *self) {
+  for (uint32_t i = 0, limit = self->size / 2; i < limit; i++) {
+    uint32_t reverse_index = self->size - 1 - i;
+    Subtree swap = *array_get(self, i);
+    *array_get(self, i) = *array_get(self, reverse_index);
+    *array_get(self, reverse_index) = swap;
+  }
+}
+
+// SubtreePool
+
+SubtreePool ts_subtree_pool_new(uint32_t capacity) {
+  SubtreePool self = {array_new(), array_new()};
+  array_reserve(&self.free_trees, capacity);
+  return self;
+}
+
+void ts_subtree_pool_delete(SubtreePool *self) {
+  if (self->free_trees.contents) {
+    for (uint32_t i = 0; i < self->free_trees.size; i++) {
+      ts_free(array_get(&self->free_trees, i)->ptr);
+    }
+    array_delete(&self->free_trees);
+  }
+  if (self->tree_stack.contents) array_delete(&self->tree_stack);
+}
+
+static SubtreeHeapData *ts_subtree_pool_allocate(SubtreePool *self) {
+  if (self->free_trees.size > 0) {
+    return array_pop(&self->free_trees).ptr;
+  } else {
+    return ts_malloc(sizeof(SubtreeHeapData));
+  }
+}
+
+static void ts_subtree_pool_free(SubtreePool *self, SubtreeHeapData *tree) {
+  if (self->free_trees.capacity > 0 && self->free_trees.size + 1 <= TS_MAX_TREE_POOL_SIZE) {
+    array_push(&self->free_trees, (MutableSubtree) {.ptr = tree});
+  } else {
+    ts_free(tree);
+  }
+}
+
+// Subtree
+
+static inline bool ts_subtree_can_inline(Length padding, Length size, uint32_t lookahead_bytes) {
+  return
+    padding.bytes < TS_MAX_INLINE_TREE_LENGTH &&
+    padding.extent.row < 16 &&
+    padding.extent.column < TS_MAX_INLINE_TREE_LENGTH &&
+    size.bytes < TS_MAX_INLINE_TREE_LENGTH &&
+    size.extent.row == 0 &&
+    size.extent.column < TS_MAX_INLINE_TREE_LENGTH &&
+    lookahead_bytes < 16;
+}
+
+Subtree ts_subtree_new_leaf(
+  SubtreePool *pool, TSSymbol symbol, Length padding, Length size,
+  uint32_t lookahead_bytes, TSStateId parse_state,
+  bool has_external_tokens, bool depends_on_column,
+  bool is_keyword, bool is_missing, const TSLanguage *language
+) {
+  TSSymbolMetadata metadata = ts_language_symbol_metadata(language, symbol);
+  bool extra = symbol == ts_builtin_sym_end;
+
+  bool is_inline = (
+    symbol <= UINT8_MAX &&
+    !has_external_tokens &&
+    // A missing token is fragile, and inline subtrees can't be.
+    !is_missing &&
+    ts_subtree_can_inline(padding, size, lookahead_bytes)
+  turn NULL;
+
+  // The format arguments are in Wasm memory, so the message is formatted by the
+  // stdlib's `vsnprintf`. Like the native lexer's `debug_buffer`, the
+  // serialization buffer doubles as a log buffer, as it's unused while scanning.
+  wasmtime_context_t *context = wasmtime_caller_context(caller);
+  uint32_t buffer_address = ts_wasm_store__serialization_buffer_address(store);
+  wasmtime_val_raw_t vsnprintf_args_and_results[4] = {
+    {.i32 = buffer_address},
+    {.i32 = TREE_SITTER_SERIALIZATION_BUFFER_SIZE},
+    args_and_results[1], // the format string
+    args_and_results[2], // the variadic arguments, i.e. a `va_list`
+  };
+  // Logging shouldn't fail the parse, so if the message can't be formatted,
+  // log a placeholder instead. If formatting traps, its stack frame is never
+  // popped, so the stack pointer must be restored.
+  wasmtime_val_t stack_pointer;
+  wasmtime_global_get(context, &store->stack_pointer_global, &stack_pointer);
+  wasm_trap_t *trap = NULL;
+  wasmtime_error_t *error = wasmtime_func_call_unchecked(
+    context,
+    &store->builtin_fn_indices.vsnprintf,
+    vsnprintf_args_and_results,
+    array_len(vsnprintf_args_and_results),
+    &trap
+  );
+  ts_assert(!error);
+
+  int32_t length;
+  if (trap) {
+    wasm_trap_delete(trap);
+    error = wasmtime_global_set(context, &store->stack_pointer_global, &stack_pointer);
+    ts_assert(!error);
+    length = -1;
+  } else {
+    length = vsnprintf_args_and_results[0].i32;
+  }
+  if (length < 0) {
+    lexer->logger.log(lexer->logger.payload, TSLogTypeLex, "failed to format log message");
+    return NULL;
+  }
+  if (length >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
+    length = TREE_SITTER_SERIALIZATION_BUFFER_SIZE - 1;
+  }
+  const uint8_t *memory = wasmtime_memory_data(context, &store->memory);
+  memcpy(lexer->debug_buffer, &memory[buffer_address], length);
+  lexer->debug_buffer[length] = '\0';
+  lexer->logger.log(lexer->logger.payload, TSLogTypeLex, lexer->debug_buffer);
+  return NULL;
+}
+
+typedef struct {
+  void *storage_location;
+  wasmtime_func_unchecked_callback_t callback;
+  wasm_functype_t *type;
+} FunctionDefinition;
+
+typedef struct {
+  const uint8_t *data;
+  size_t size;
+} WasmMemory;
+
+static bool wasm_memory__contains(const WasmMemory *memory, int32_t address, size_t size) {
+  if (address < 0) return false;
+  size_t start = (size_t)address;
+  return start <= memory->size && size <= memory->size - start;
+}
+
+static bool wasm_memory__read(const WasmMemory *memory, int32_t address, void *result, size_t size) {
+  if (!wasm_memory__contains(memory, address, size)) return false;
+  memcpy(result, &memory->data[address], size);
+  return true;
+}
+
+static bool wasm_memory__string_length(const WasmMemory *memory, int32_t address, size_t *length) {
+  if (address < 0 || (size_t)address >= memory->size) return false;
+  const uint8_t *data = &memory->data[address];
+  size_t limit = memory->size - (size_t)address;
+  for (size_t i = 0; i < limit; i++) {
+    if (data[i] == 0) {
+      *length = i;
+      return true;
+    }
+  }
+  return false;
+}
+
+static void *copy(const WasmMemory *memory, int32_t address, size_t size, bool *ok) {
+  if (!*ok || size == 0) return NULL;
+  if (!wasm_memory__contains(memory, address, size)) {
+    *ok = false;
+    return NULL;
+  }
+  void *result = ts_malloc(size);
+  memcpy(result, &memory->data[address], size);
+  return result;
+}
+
+static void *copy_unsized_static_array(
+  const WasmMemory *memory,
+  int32_t start_address,
+  const int32_t all_addresses[],
+  size_t address_count,
+  bool *ok
+) {
+  if (!*ok || start_address == 0) return NULL;
+  if (start_address < 0) {
+    *ok = false;
+    return NULL;
+  }
+
+  int32_t end_address = 0;
+  for (size_t i = 0; i < address_count; i++) {
+    if (all_addresses[i] > start_address) {
+      if (!end_address || all_addresses[i] < end_address) {
+        end_address = all_addresses[i];
+      }
+    }
+  }
+
+  if (!end_address) return NULL;
+  size_t size = end_address - start_address;
+  if (!wasm_memory__contains(memory, start_address, size)) {
+    *ok = false;
+    return NULL;
+  }
+  void *result = ts_malloc(size);
+  memcpy(result, &memory->data[start_address], size);
+  return result;
+}
+
+static void *copy_strings(
+  const WasmMemory *memory,
+  int32_t array_address,
+  size_t count,
+  StringData *string_data,
+  bool *ok
+) {
+  if (!*ok) return NULL;
+  if (count > SIZE_MAX / sizeof(char *)) {
+    *ok = false;
+    return NULL;
+  }
+  if (count > (SIZE_MAX / sizeof(int32_t)) ||
+      !wasm_memory__contains(memory, array_address, count * sizeof(int32_t))) {
+    *ok = false;
+    return NULL;
+  }
+
+  const char **result = ts_malloc(count * sizeof(char *));
+  for (size_t i = 0; i < count; i++) {
+    int32_t address;
+    memcpy(&address, &memory->data[array_address + i * sizeof(address)], sizeof(address));
+    if (address == 0) {
+      result[i] = (const char *)-1;
+    } else {
+      size_t len;
+      if (!wasm_memory__string_length(memory, address, &len) || len > UINT32_MAX) {
+        ts_free(result);
+        *ok = false;
+        return NULL;
+      }
+      result[i] = (const char *)(uintptr_t)string_data->size;
+      array_extend(string_data, len + 1, &memory->data[address]);
+    }
+  }
+  for (size_t i = 0; i < count; i++) {
+    if (result[i] == (const char *)-1) {
+      result[i] = NULL;
+    } else {
+      result[i] = string_data->contents + (uintptr_t)result[i];
+    }
+  }
+  return result;
+}
+
+static void *copy_string(
+  const WasmMemory *memory,
+  int32_t address,
+  bool *ok
+) {
+  if (!*ok) return NULL;
+  size_t len;
+  if (!wasm_memory__string_length(memory, address, &len)) {
+    *ok = false;
+    return NULL;
+  }
+  const char *string = (const char *)&memory->data[address];
+  char *result = ts_malloc(len + 1);
+  memcpy(result, string, len + 1);
+  return result;
+}
+
+static void delete_partially_loaded_language(
+  TSWasmLanguage *result,
+  StringData *symbol_name_buffer,
+  StringData *field_name_buffer
+) {
+  if (result) {
+    TSLanguage *language = &result->language;
+    ts_free((void *)language->alias_map);
+    ts_free((void *)language->alias_sequences);
+    ts_free((void *)language->external_scanner.symbol_map);
+    ts_free((void *)language->field_map_entries);
+    ts_free((void *)language->field_map_slices);
+    ts_free((void *)language->field_names);
+    ts_free((void *)language->lex_modes);
+    ts_free((void *)language->name);
+    ts_free((void *)language->parse_actions);
+    ts_free((void *)language->parse_table);
+    ts_free((void *)language->primary_state_ids);
+    ts_free((void *)language->public_symbol_map);
+    ts_free((void *)language->reserved_words);
+    ts_free((void *)language->small_parse_table);
+    ts_free((void *)language->small_parse_table_map);
+    ts_free((void *)language->supertype_map_entries);
+    ts_free((void *)language->supertype_map_slices);
+    ts_free((void *)language->supertype_symbols);
+    ts_free((void *)language->symbol_metadata);
+    ts_free((void *)language->symbol_names);
+    ts_free(result);
+  }
+  array_delete(symbol_name_buffer);
+  array_delete(field_name_buffer);
+}
+
+static bool name_eq(const wasm_name_t *name, const char *string) {
+  size_t length = strlen(string);
+  return name->size == length && memcmp(name->data, string, length) == 0;
+}
+
+static inline wasm_functype_t* wasm_functype_new_4_0(
+  wasm_valtype_t* p1,
+  wasm_valtype_t* p2,
+  wasm_valtype_t* p3,
+  wasm_valtype_t* p4
+) {
+  wasm_valtype_t* ps[4

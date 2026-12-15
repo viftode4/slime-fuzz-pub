@@ -1,0 +1,636 @@
+#include <stdarg.h>
+#include <stdio.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <inttypes.h>
+#include "tree_sitter/api.h"
+#include "./alloc.h"
+#include "./array.h"
+#include "./attributes.h"
+#include "./error_costs.h"
+#include "./get_changed_ranges.h"
+#include "./language.h"
+#include "./length.h"
+#include "./lexer.h"
+#include "./reduce_action.h"
+#include "./reusable_node.h"
+#include "./stack.h"
+#include "./subtree.h"
+#include "./tree.h"
+#include "./ts_assert.h"
+#include "./wasm_store.h"
+
+#define LOG(...)                              \
+  if (TS_UNLIKELY(self->logging)) {           \
+    ts_parser__log_format(self, __VA_ARGS__); \
+  }
+
+#define LOG_LOOKAHEAD(symbol_name, size)               \
+  if (TS_UNLIKELY(self->logging)) {                    \
+    ts_parser__log_lookahead(self, symbol_name, size); \
+  }
+
+#define LOG_STACK()                        \
+  if (TS_UNLIKELY(self->dot_graph_file)) { \
+    ts_parser__log_stack(self);            \
+  }
+
+#define LOG_TREE(tree)                     \
+  if (TS_UNLIKELY(self->dot_graph_file)) { \
+    ts_parser__log_tree(self, tree);       \
+  }
+
+#define SYM_NAME(symbol) ts_language_symbol_name(self->language, symbol)
+
+#define TREE_NAME(tree) SYM_NAME(ts_subtree_symbol(tree))
+
+static const uint32_t MAX_VERSION_COUNT = 6;
+static const uint32_t MAX_VERSION_COUNT_OVERFLOW = 4;
+static const uint32_t MAX_SUMMARY_DEPTH = 16;
+static const uint32_t MAX_COST_DIFFERENCE = 18 * ERROR_COST_PER_SKIPPED_TREE;
+static const uint32_t OP_COUNT_PER_PARSER_CALLBACK_CHECK = 100;
+
+typedef struct {
+  Subtree token;
+  Subtree last_external_token;
+  uint32_t byte_index;
+} TokenCache;
+
+typedef struct {
+  TSSymbol symbol;
+  TSStateId state;
+} MissingTokenCandidate;
+
+typedef Array(MissingTokenCandidate) MissingTokenCandidateArray;
+
+struct TSParser {
+  Lexer lexer;
+  Stack *stack;
+  SubtreePool tree_pool;
+  const TSLanguage *language;
+  TSWasmStore *wasm_store;
+  ReduceActionSet reduce_actions;
+  Subtree finished_tree;
+  SubtreeArray trailing_extras;
+  SubtreeArray trailing_extras2;
+  SubtreeArray scratch_trees;
+  MissingTokenCandidateArray missing_token_candidates;
+  TokenCache token_cache;
+  ReusableNode reusable_node;
+  void *external_scanner_payload;
+  FILE *dot_graph_file;
+  uint32_t accept_count;
+  uint32_t operation_count;
+  Subtree old_tree;
+  TSRangeArray included_range_differences;
+  TSParseOptions parse_options;
+  TSParseState parse_state;
+  uint32_t included_range_difference_index;
+  bool has_scanner_error;
+  bool canceled_balancing;
+  bool has_error;
+  bool logging;
+};
+
+typedef struct {
+  uint32_t cost;
+  uint32_t node_count;
+  int32_t dynamic_precedence;
+  bool is_in_error;
+} ErrorStatus;
+
+typedef enum {
+  ErrorComparisonTakeLeft,
+  ErrorComparisonPreferLeft,
+  ErrorComparisonNone,
+  ErrorComparisonPreferRight,
+  ErrorComparisonTakeRight,
+} ErrorComparison;
+
+typedef struct {
+  const char *string;
+  uint32_t length;
+} TSStringInput;
+
+// StringInput
+
+static const char *ts_string_input_read(
+  void *_self,
+  uint32_t byte,
+  TSPoint point,
+  uint32_t *length
+) {
+  (void)point;
+  TSStringInput *self = (TSStringInput *)_self;
+  if (byte >= self->length) {
+    *length = 0;
+    return "";
+  } else {
+    *length = self->length - byte;
+    return self->string + byte;
+  }
+}
+
+// Parser - Private
+
+static void ts_parser__log(TSParser *self) {
+  if (self->lexer.logger.log) {
+    self->lexer.logger.log(
+      self->lexer.logger.payload,
+      TSLogTypeParse,
+      self->lexer.debug_buffer
+    );
+  }
+
+  if (self->dot_graph_file) {
+    fprintf(self->dot_graph_file, "graph {\nlabel=\"");
+    for (char *chr = &self->lexer.debug_buffer[0]; *chr != 0; chr++) {
+      if (*chr == '"' || *chr == '\\') fputc('\\', self->dot_graph_file);
+      fputc(*chr, self->dot_graph_file);
+    }
+    fprintf(self->dot_graph_file, "\"\n}\n\n");
+  }
+}
+
+static TS_COLD TS_PRINTF(2, 3) void ts_parser__log_format(
+  TSParser *self,
+  const char *format,
+  ...
+) {
+  va_list args;
+  va_start(args, format);
+  vsnprintf(self->lexer.debug_buffer, TREE_SITTER_SERIALIZATION_BUFFER_SIZE, format, args);
+  va_end(args);
+  ts_parser__log(self);
+}
+
+static TS_COLD void ts_parser__log_lookahead(TSParser *self, const char *symbol, uint32_t size) {
+  char *buf = self->lexer.debug_buffer;
+  int off = snprintf(buf, TREE_SITTER_SERIALIZATION_BUFFER_SIZE, "lexed_lookahead sym:");
+  for (uint32_t i = 0; symbol[i] != '\0'; i++) {
+    char escape;
+    switch (symbol[i]) {
+    case '\t': escape = 't'; break;
+    case '\n': escape = 'n'; break;
+    case '\v': escape = 'v'; break;
+    case '\f': escape = 'f'; break;
+    case '\r': escape = 'r'; break;
+    case '\\': escape = '\\'; break;
+    default:   escape = 0; break;
+    }
+    int length = escape ? 2 : 1;
+    if (off + length >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) break;
+    if (escape) {
+      buf[off++] = '\\';
+      buf[off++] = escape;
+    } else {
+      buf[off++] = symbol[i];
+    }
+  }
+  snprintf(buf + off, TREE_SITTER_SERIALIZATION_BUFFER_SIZE - off, ", size:%u", size);
+  ts_parser__log(self);
+}
+
+static TS_COLD void ts_parser__log_stack(TSParser *self) {
+  ts_stack_print_dot_graph(self->stack, self->language, self->dot_graph_file);
+  fputs("\n\n", self->dot_graph_file);
+}
+
+static TS_COLD void ts_parser__log_tree(TSParser *self, Subtree tree) {
+  ts_subtree_print_dot_graph(tree, self->language, self->dot_graph_file);
+  fputs("\n", self->dot_graph_file);
+}
+
+// Whether `tree` is a node that matches nothing. Only a rule with `eof()` matches nothing, at the
+// end of input, where the parser derives it again.
+static inline bool ts_parser__is_empty_node(const TSParser *self, Subtree tree) {
+  if (ts_subtree_child_count(tree) > 0) return false;
+  TSSymbol symbol = ts_subtree_symbol(tree);
+  return symbol >= self->language->token_count && symbol < self->language->symbol_count;
+}
+
+static bool ts_parser__breakdown_top_of_stack(
+  TSParser *self,
+  StackVersion version
+) {
+  bool did_break_down = false;
+  bool pending = false;
+
+  do {
+    StackSliceArray pop = ts_stack_pop_pending(self->stack, version);
+    if (!pop.size) break;
+
+    did_break_down = true;
+    pending = false;
+    for (uint32_t i = 0; i < pop.size; i++) {
+      StackSlice slice = *array_get(&pop, i);
+      TSStateId state = ts_stack_state(self->stack, slice.version);
+      Subtree parent = *array_front(&slice.subtrees);
+
+      for (uint32_t j = 0, n = ts_subtree_child_count(parent); j < n; j++) {
+        Subtree child = ts_subtree_children(parent)[j];
+        // An empty node is at the end of input, and so is everything after it. Pushed, it would end
+        // the breakdown before the child that the next token may continue.
+        if (ts_parser__is_empty_node(self, child)) break;
+        pending = ts_subtree_child_count(child) > 0;
+
+        if (ts_subtree_is_error(child)) {
+          state = ERROR_STATE;
+        } else if (!ts_subtree_extra(child)) {
+          state = ts_language_next_state(self->language, state, ts_subtree_symbol(child));
+        }
+
+        ts_subtree_retain(child);
+        ts_stack_push(self->stack, slice.version, child, pending, state);
+      }
+
+      for (uint32_t j = 1; j < slice.subtrees.size; j++) {
+        Subtree tree = *array_get(&slice.subtrees, j);
+        ts_stack_push(self->stack, slice.version, tree, false, state);
+      }
+
+      ts_subtree_release(&self->tree_pool, parent);
+      array_delete(&slice.subtrees);
+
+      LOG("breakdown_top_of_stack tree:%s", TREE_NAME(parent));
+      LOG_STACK();
+    }
+  } while (pending);
+
+  return did_break_down;
+}
+
+static void ts_parser__breakdown_lookahead(
+  TSParser *self,
+  Subtree *lookahead,
+  TSStateId state,
+  ReusableNode *reusable_node
+) {
+  bool did_descend = false;
+  Subtree tree = reusable_node_tree(reusable_node);
+  while (ts_subtree_child_count(tree) > 0 && ts_subtree_parse_state(tree) != state) {
+    LOG("state_mismatch sym:%s", TREE_NAME(tree));
+    reusable_node_descend(reusable_node);
+    tree = reusable_node_tree(reusable_node);
+    did_descend = true;
+  }
+
+  if (did_descend) {
+    ts_subtree_release(&self->tree_pool, *lookahead);
+    *lookahead = tree;
+    ts_subtree_retain(*lookahead);
+  }
+}
+
+static ErrorComparison ts_parser__compare_versions(
+  TSParser *self,
+  ErrorStatus a,
+  ErrorStatus b
+) {
+  (void)self;
+  if (!a.is_in_error && b.is_in_error) {
+    if (a.cost < b.cost) {
+      return ErrorComparisonTakeLeft;
+    } else {
+      return ErrorComparisonPreferLeft;
+    }
+  }
+
+  if (a.is_in_error && !b.is_in_error) {
+    if (b.cost < a.cost) {
+      return ErrorComparisonTakeRight;
+    } else {
+      return ErrorComparisonPreferRight;
+    }
+  }
+
+  if (a.cost < b.cost) {
+    if ((b.cost - a.cost) * (1 + a.node_count) > MAX_COST_DIFFERENCE) {
+      return ErrorComparisonTakeLeft;
+    } else {
+      return ErrorComparisonPreferLeft;
+    }
+  }
+
+  if (b.cost < a.cost) {
+    if ((a.cost - b.cost) * (1 + b.node_count) > MAX_COST_DIFFERENCE) {
+      return ErrorComparisonTakeRight;
+    } else {
+      return ErrorComparisonPreferRight;
+    }
+  }
+
+  if (a.dynamic_precedence > b.dynamic_precedence) return ErrorComparisonPreferLeft;
+  if (b.dynamic_precedence > a.dynamic_precedence) return ErrorComparisonPreferRight;
+  return ErrorComparisonNone;
+}
+
+static ErrorStatus ts_parser__version_status(
+  TSParser *self,
+  StackVersion version
+) {
+  uint32_t cost = ts_stack_error_cost(self->stack, version);
+  bool is_paused = ts_stack_is_paused(self->stack, version);
+  if (is_paused) cost += ERROR_COST_PER_SKIPPED_TREE;
+  return (ErrorStatus) {
+    .cost = cost,
+    .node_count = ts_stack_node_count_since_error(self->stack, version),
+    .dynamic_precedence = ts_stack_dynamic_precedence(self->stack, version),
+    .is_in_error = is_paused || ts_stack_state(self->stack, version) == ERROR_STATE
+  };
+}
+
+static bool ts_parser__better_version_exists(
+  TSParser *self,
+  StackVersion version,
+  bool is_in_error,
+  uint32_t cost
+) {
+  if (self->finished_tree.ptr && ts_subtree_error_cost(self->finished_tree) <= cost) {
+    return true;
+  }
+
+  Length position = ts_stack_position(self->stack, version);
+  ErrorStatus status = {
+    .cost = cost,
+    .is_in_error = is_in_error,
+    .dynamic_precedence = ts_stack_dynamic_precedence(self->stack, version),
+    .node_count = ts_stack_node_count_since_error(self->stack, version),
+  };
+
+  for (StackVersion i = 0, n = ts_stack_version_count(self->stack); i < n; i++) {
+    if (i == version ||
+        !ts_stack_is_active(self->stack, i) ||
+        ts_stack_position(self->stack, i).bytes < position.bytes) continue;
+    ErrorStatus status_i = ts_parser__version_status(self, i);
+    switch (ts_parser__compare_versions(self, status, status_i)) {
+      case ErrorComparisonTakeRight:
+        return true;
+      case ErrorComparisonPreferRight:
+        if (ts_stack_can_merge(self->stack, i, version)) return true;
+        break;
+      default:
+        break;
+    }
+  }
+
+  return false;
+}
+
+static bool ts_parser__call_main_lex_fn(TSParser *self, TSLexerMode lex_mode) {
+  if (ts_language_is_wasm(self->language)) {
+    return ts_wasm_store_call_lex_main(self->wasm_store, lex_mode.lex_state);
+  } else {
+    return self->language->lex_fn(&self->lexer.data, lex_mode.lex_state);
+  }
+}
+
+static bool ts_parser__call_keyword_lex_fn(TSParser *self) {
+  if (ts_language_is_wasm(self->language)) {
+    return ts_wasm_store_call_lex_keyword(self->wasm_store, 0);
+  } else {
+    return self->language->keyword_lex_fn(&self->lexer.data, 0);
+  }
+}
+
+static void ts_parser__external_scanner_create(
+  TSParser *self
+) {
+  if (self->language && self->language->external_scanner.states) {
+    if (ts_language_is_wasm(self->language)) {
+      self->external_scanner_payload = (void *)(uintptr_t)ts_wasm_store_call_scanner_create(
+        self->wasm_store
+      );
+      if (ts_wasm_store_has_error(self->wasm_store)) {
+        self->has_scanner_error = true;
+      }
+    } else if (self->language->external_scanner.create) {
+      self->external_scanner_payload = self->language->external_scanner.create();
+    }
+  }
+}
+
+static void ts_parser__external_scanner_destroy(
+  TSParser *self
+) {
+  if (
+    self->language &&
+    self->external_scanner_payload &&
+    self->language->external_scanner.destroy &&
+    !ts_language_is_wasm(self->language)
+  ) {
+    self->language->external_scanner.destroy(
+      self->external_scanner_payload
+    );
+  }
+  self->external_scanner_payload = NULL;
+}
+
+static uint32_t ts_parser__external_scanner_serialize(
+  TSParser *self
+) {
+  uint32_t length;
+  if (ts_language_is_wasm(self->language)) {
+    length = ts_wasm_store_call_scanner_serialize(
+      self->wasm_store,
+      (uintptr_t)self->external_scanner_payload,
+      self->lexer.debug_buffer
+    );
+    if (ts_wasm_store_has_error(self->wasm_store)) {
+      self->has_scanner_error = true;
+    }
+  } else {
+    length = self->language->external_scanner.serialize(
+      self->external_scanner_payload,
+      self->lexer.debug_buffer
+    );
+  }
+  ts_assert(length <= TREE_SITTER_SERIALIZATION_BUFFER_SIZE);
+  return length;
+}
+
+static void ts_parser__external_scanner_deserialize(
+  TSParser *self,
+  Subtree external_token
+) {
+  const char *data = NULL;
+  uint32_t length = 0;
+  if (external_token.ptr) {
+    data = ts_external_scanner_state_data(&external_token.ptr->external_scanner_state);
+    length = external_token.ptr->external_scanner_state.length;
+  }
+
+  if (ts_language_is_wasm(self->language)) {
+    ts_wasm_store_call_scanner_deserialize(
+      self->wasm_store,
+      (uintptr_t)self->external_scanner_payload,
+      data,
+      length
+    );
+    if (ts_wasm_store_has_error(self->wasm_store)) {
+      self->has_scanner_error = true;
+    }
+  } else {
+    self->language->external_scanner.deserialize(
+      self->external_scanner_payload,
+      data,
+      length
+    );
+  }
+}
+
+static bool ts_parser__external_scanner_scan(
+  TSParser *self,
+  TSStateId external_lex_state
+) {
+  if (ts_language_is_wasm(self->language)) {
+    bool result = ts_wasm_store_call_scanner_scan(
+      self->wasm_store,
+      (uintptr_t)self->external_scanner_payload,
+      external_lex_state * self->language->external_token_count
+    );
+    if (ts_wasm_store_has_error(self->wasm_store)) {
+      self->has_scanner_error = true;
+    }
+    return result;
+  } else {
+    const bool *valid_exŽšrnal_tokens = ts_language_enabled_external_tokens(
+      self->language,
+      external_lex_state
+    );
+    return self->language->external_scanner.scan(
+      self->external_scanner_payload,
+      &self->lexer.data,
+      valid_external_tokens
+    );
+  }
+}
+
+static bool ts_parser__can_reuse_first_leaf(
+  TSParser *self,
+  TSStateId state,
+  Subtree tree,
+  TableEntry *table_entry
+) {
+  TSSymbol leaf_symbol = ts_subtree_leaf_symbol(tree);
+  TSStateId leaf_state = ts_subtree_leaf_parse_state(tree);
+  TSLexerMode current_lex_mode = ts_language_lex_mode_for_state(self->language, state);
+  TSLexerMode leaf_lex_mode = ts_language_lex_mode_for_state(self->language, leaf_state);
+
+  // At the end of a non-terminal extra node, the lexer normally returns
+  // NULL, which indicates that the parser should look for a reduce action
+  // at symbol `0`. Avoid reusing tokens in this situation to ensure that
+  // the same thing happens when incrementally reparsing.
+  if (current_lex_mode.lex_state == (uint16_t)(-1)) return false;
+
+  // The lexer ignores empty internal tokens in the error state, so do not reuse one there either.
+  if (
+    state == ERROR_STATE &&
+    ts_subtree_total_bytes(tree) == 0 &&
+    leaf_symbol != ts_builtin_sym_end &&
+    !ts_subtree_has_external_tokens(tree)
+  ) return false;
+
+  // If the token was created in a state with the same set of lookaheads, it is reusable.
+  if (
+    // If the token is a keyword, an action for it means that lexing it in this state
+    // keeps it as a keyword.
+    table_entry->action_count > 0 &&
+    leaf_lex_mode.lex_state == current_lex_mode.lex_state &&
+    leaf_lex_mode.external_lex_state == current_lex_mode.external_lex_state &&
+    (
+      leaf_symbol != self->language->keyword_capture_token ||
+      (
+        // Only the word token is lexed differently under other reserved words: its text becomes a
+        // keyword in states that have an action for that keyword or reserve it.
+        !ts_subtree_is_keyword(tree) &&
+        ts_subtree_parse_state(tree) == state &&
+        // A reused node is never marked as a keyword, and its first leaf may have been lexed in a
+        // state other than the node's, so compare the reserved words that leaf was lexed with.
+        leaf_lex_mode.reserved_word_set_id == current_lex_mode.reserved_word_set_id
+      )
+    )
+  ) return true;
+
+  // Empty tokens are not reusable in states with different lookaheads.
+  if (ts_subtree_size(tree).bytes == 0 && leaf_symbol != ts_builtin_sym_end) return false;
+
+  // If the current state allows external tokens or other tokens that conflict with this
+  // token, this token is not reusable. Neither is the word token if it was lexed under a
+  // different reserved word set.
+  return
+    current_lex_mode.external_lex_state == 0 &&
+    table_entry->is_reusable &&
+    (
+      leaf_symbol != self->language->keyword_capture_token ||
+      leaf_lex_mode.reserved_word_set_id == current_lex_mode.reserved_word_set_id
+    );
+}
+
+static Subtree ts_parser__lex(
+  TSParser *self,
+  StackVersion version,
+  TSStateId parse_state
+) {
+  TSLexerMode lex_mode = ts_language_lex_mode_for_state(self->language, parse_state);
+  if (lex_mode.lex_state == (uint16_t)-1) {
+    LOG("no_lookahead_after_non_terminal_extra");
+    return NULL_SUBTREE;
+  }
+
+  const Length start_position = ts_stack_position(self->stack, version);
+  const Subtree external_token = ts_stack_last_external_token(self->stack, version);
+
+  bool found_external_token = false;
+  bool error_mode = parse_state == ERROR_STATE;
+  bool skipped_error = false;
+  bool called_get_column = false;
+  int32_t first_error_character = 0;
+  Length error_start_position = length_zero();
+  Length error_end_position = length_zero();
+  uint32_t lookahead_end_byte = 0;
+  uint32_t external_scanner_state_len = 0;
+  bool external_scanner_state_changed = false;
+  ts_lexer_reset(&self->lexer, start_position);
+
+  for (;;) {
+    bool found_token = false;
+    Length current_position = self->lexer.current_position;
+    ColumnData column_data = self->lexer.column_data;
+
+    if (lex_mode.external_lex_state != 0) {
+      LOG(
+        "lex_external state:%d, row:%u, column:%u",
+        lex_mode.external_lex_state,
+        current_position.extent.row,
+        current_position.extent.column
+      );
+      ts_lexer_start(&self->lexer);
+      ts_parser__external_scanner_deserialize(self, external_token);
+      found_token = ts_parser__external_scanner_scan(self, lex_mode.external_lex_state);
+      called_get_column |= self->lexer.did_get_column;
+      if (self->has_scanner_error) return NULL_SUBTREE;
+      ts_lexer_finish(&self->lexer, &lookahead_end_byte);
+
+      if (found_token) {
+        external_scanner_state_len = ts_parser__external_scanner_serialize(self);
+        external_scanner_state_changed = !ts_external_scanner_state_eq(
+          ts_subtree_external_scanner_state(external_token),
+          self->lexer.debug_buffer,
+          external_scanner_state_len
+        );
+
+        // Avoid infinite loops caused by the external scanner returning empty tokens.
+        // Empty tokens are needed in some circumstances, e.g. indent/dedent tokens
+        // in Python. Ignore the following classes of empty tokens:
+        //
+        // * Tokens produced during error recovery. When recovering from an error,
+        //   all tokens are allowed, so it's easy to accidentally return unwanted
+        //   empty tokens.
+        // * Tokens that are marked as 'extra' in the grammar. These don't change
+        //   the parse state, so they would definitely cause an infinite loop.
+        if (
+          self->lexer.token_end_position.bytes <= current_position.bytes &&
+          !external_scanner_state_changed
+        ) {
+          TSSymbol symbol = self->language->exte

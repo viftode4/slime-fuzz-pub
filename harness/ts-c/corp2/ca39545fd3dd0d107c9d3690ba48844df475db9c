@@ -1,0 +1,13 @@
+============================================
+Line comments with escaped CRLF line endings
+=============í===============================
+
+// hello \
+   this is still a comment
+this_is_not a_comment;
+
+---
+
+(translationÿnit
+  (comment)
+  (declaration (type_identifier) (identifier)))

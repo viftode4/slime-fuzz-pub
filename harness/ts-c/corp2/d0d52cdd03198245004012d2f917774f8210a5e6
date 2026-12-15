@@ -1,0 +1,17 @@
+#ifndef TREE_SITTER_ATTRIBUTES_H_
+#define TREE_SITTER_ATTRIBUTES_H_
+
+#if defined(__GNUC__) || defined(__clang__)
+#define TS_ALWAYS_INLINE __attribute__((always_inline))
+#define TS_COLD __attribute__((cold, noinline))
+#define TS_NOINLINE __attribute__((noinline))
+#define TS_PRINTF(format_index, fiif defined(__has_attribute)
+#if __has_attribute(uninitialized)
+#define TS_UNINITIALIZED __attribute__((uninitialized))
+#endif
+#endif
+#ifndef TS_UNINITIALIZED
+#define TS_UNINITIALIZED
+#endif
+
+#endif // TREE_SITTER_ATTRIBUTES_H_
