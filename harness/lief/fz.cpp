@@ -17,8 +17,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t*d,size_t n){
     for(auto&x:e->notes()) (void)x.name();
     for(auto&x:e->dynamic_symbols()) (void)x.name();
     for(auto&x:e->dynamic_relocations()) (void)x.address();
-    auto ft=e->header().file_type(); using FT=LIEF::ELF::Header::FILE_TYPE; bool ok=true; for(auto&x:e->segments()) if(x.content().size()<x.physical_size()) ok=false; /* GHSA-fg6v-7w69-xjxm */
-    if(ok&&(ft==FT::EXEC||ft==FT::DYN||ft==FT::REL)){ std::ostringstream os; e->write(os);}
+    /* ELF write()/rebuild disabled: both GHSA-fg6v-7w69-xjxm (segment content<physical_size
+       subspan OOB in Builder::build_sections) and GHSA-q536-9r6g-4p3v (heap-buffer-overflow in
+       DataHandler::make_hole via add_section<-ExeLayout::relocate<-build_exe_lib<-write) are
+       unfixed upstream (main 8b03810, both GHSA still triage/0 comments as of 15 Dec). A per-bug
+       predicate only re-finds the same crash; disabling the whole write path until LIEF fixes
+       either keeps the parse/traversal side fuzzing productive without rediscovering known bugs. */
   } else if(auto*m=dynamic_cast<LIEF::MachO::Binary*>(b.get())){
     std::ostringstream os; m->write(os);
   } else if(auto*p=dynamic_cast<LIEF::PE::Binary*>(b.get())){
