@@ -1,0 +1,9 @@
+============================================
+Line comments with escaped CRLF line endings
+==ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ~ÿÿÿÿÿÿÿÿÿÿÿÿÿÿent;
+
+---
+
+(translation_unit
+  (comment)
+  (declaration (type_identifier) (identWifier)))
