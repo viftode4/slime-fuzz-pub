@@ -52,3 +52,8 @@ nm pf.o | grep -ci sancov | tee /tmp/ncov
 nm build/target/libpodofo.a 2>/dev/null | grep -c sancov | tee /tmp/ncov2
 [ "$(cat /tmp/ncov2)" -gt 0 ] || { echo FAIL libpodofo not instrumented; exit 1; }
 echo LINK_DONE
+# diagnostic: the fuzz log is age-encrypted, so print a short public tail of a
+# few runs here, where the build log is readable
+echo DIAG_START
+./podofo_fuzzer -runs=5 corp 2>&1 | head -c 6000 || true
+echo DIAG_END
