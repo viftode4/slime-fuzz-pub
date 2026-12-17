@@ -22,13 +22,13 @@ jobs:
           AGE_KEY: ${{ secrets.AGE_KEY }}
         run: |
           sudo apt-get install -y age >/dev/null 2>&1 || true
-          sudo apt-get install -y age >/dev/null 2>&1 || true
           printf '%s\n' "$AGE_KEY" > key.txt
           age -d -i key.txt -o crash.bin repro/lief-crash.age
           rm -f key.txt
-          LIB=$(find b -name 'libLIEF.a' | head -1)
+          # LIEF static build pulls in third-party archives (mbedtls, spdlog, utf8, ...): link them all.
+          LIBS=$(find b -name '*.a' | sort)
           INC=$(find b -name config.h | sed 's#/LIEF/config.h$##' | sort -u | sed 's/^/-I/' | tr '\n' ' ')
-          clang++ -std=c++17 -fsanitize=address -g repro/repro.cpp -Isrc/include $INC $LIB -o repro 2>&1 | tail -5
+          clang++ -std=c++17 -fsanitize=address -g repro/repro.cpp -Isrc/include $INC -Wl,--start-group $LIBS -Wl,--end-group -lpthread -ldl -o repro > link.log 2>&1 || { tail -40 link.log; exit 1; }
           ls -la repro
       - name: control then crash input
         run: |
