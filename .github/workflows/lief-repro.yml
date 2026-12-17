@@ -1,0 +1,38 @@
+name: lief-repro
+on:
+  workflow_dispatch: {}
+jobs:
+  repro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: clone LIEF at pinned rev
+        run: |
+          git clone -q https://github.com/lief-project/LIEF src
+          git -C src checkout -q 8b0381070b73c0dae2a8ae38a70db83d4c5fdb14
+          git -C src rev-parse HEAD
+      - name: build LIEF with ASan
+        run: |
+          sudo apt-get install -y ninja-build >/dev/null 2>&1 || true
+          cmake -S src -B b -GNinja -DCMAKE_BUILD_TYPE=Debug -DLIEF_PYTHON_API=OFF -DLIEF_EXAMPLES=OFF -DLIEF_C_API=OFF -DLIEF_DEX=OFF -DLIEF_ART=OFF -DLIEF_OAT=OFF -DLIEF_VDEX=OFF -DLIEF_LOGGING=OFF -DBUILD_SHARED_LIBS=OFF -DLIEF_DEBUG_INFO=OFF -DLIEF_OBJC=OFF -DLIEF_DYLD_SHARED_CACHE=OFF -DLIEF_ASM=OFF -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="-fsanitize=address -g -O1" -DCMAKE_C_FLAGS="-fsanitize=address -g -O1" > cm.log 2>&1 || { tail -30 cm.log; exit 1; }
+          cmake --build b -j4 > build.log 2>&1 || { tail -30 build.log; exit 1; }
+      - name: decrypt input and compile repro
+        env:
+          AGE_KEY: ${{ secrets.AGE_KEY }}
+        run: |
+          printf '%s\n' "$AGE_KEY" > key.txt
+          age -d -i key.txt -o crash.bin repro/lief-crash.age
+          rm -f key.txt
+          LIB=$(find b -name 'libLIEF.a' | head -1)
+          INC=$(find b -name config.h | sed 's#/LIEF/config.h$##' | sort -u | sed 's/^/-I/' | tr '\n' ' ')
+          clang++ -std=c++17 -fsanitize=address -g repro/repro.cpp -Isrc/include $INC $LIB -o repro 2>&1 | tail -5
+          ls -la repro
+      - name: control then crash input
+        run: |
+          echo "== control: /bin/true (valid ELF, expect ok, no ASan error)"
+          ASAN_OPTIONS=detect_leaks=0 ./repro /bin/true > control.out 2>&1; echo "control exit=$?"; grep -E "ok|notelf|ERROR: AddressSanitizer" control.out | head -3
+          echo "== crash input (expect ASan error in Builder)"
+          ASAN_OPTIONS=detect_leaks=0 ./repro crash.bin > crash.out 2>&1; echo "crash exit=$?"
+          grep -E "ERROR: AddressSanitizer|SUMMARY|#[0-9]+ .*(Builder|copy_into|build_sections)" crash.out | head -20
+          rm -f crash.bin
