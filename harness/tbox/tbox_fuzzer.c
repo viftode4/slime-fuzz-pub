@@ -2,6 +2,11 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* Known upstream leak in tb_xml_reader_load (unmatched end tag at document
+   level drops the document node). Turn LeakSanitizer off so the run keeps
+   going and finds crashes; the leak is kept as a separate finding. */
+const char *__asan_default_options(void) { return "detect_leaks=0"; }
+
 static int g_init = 0;
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
