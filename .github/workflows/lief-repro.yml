@@ -28,13 +28,13 @@ jobs:
           # LIEF static build pulls in third-party archives (mbedtls, spdlog, utf8, ...): link them all.
           LIBS=$(find b -name '*.a' | sort)
           INC=$(find b -name config.h | sed 's#/LIEF/config.h$##' | sort -u | sed 's/^/-I/' | tr '\n' ' ')
-          clang++ -std=c++17 -fsanitize=address -g repro/repro.cpp -Isrc/include $INC -Wl,--start-group $LIBS -Wl,--end-group -lpthread -ldl -o repro > link.log 2>&1 || { tail -40 link.log; exit 1; }
-          ls -la repro
+          clang++ -std=c++17 -fsanitize=address -g repro/repro.cpp -Isrc/include $INC -Wl,--start-group $LIBS -Wl,--end-group -lpthread -ldl -o repro_bin > link.log 2>&1 || { tail -40 link.log; exit 1; }
+          ls -la repro_bin
       - name: control then crash input
         run: |
           echo "== control: /bin/true (valid ELF, expect ok, no ASan error)"
-          ASAN_OPTIONS=detect_leaks=0 ./repro /bin/true > control.out 2>&1; echo "control exit=$?"; grep -E "ok|notelf|ERROR: AddressSanitizer" control.out | head -3
+          ASAN_OPTIONS=detect_leaks=0 ./repro_bin /bin/true > control.out 2>&1; echo "control exit=$?"; grep -E "ok|notelf|ERROR: AddressSanitizer" control.out | head -3
           echo "== crash input (expect ASan error in Builder)"
-          ASAN_OPTIONS=detect_leaks=0 ./repro crash.bin > crash.out 2>&1; echo "crash exit=$?"
+          ASAN_OPTIONS=detect_leaks=0 ./repro_bin crash.bin > crash.out 2>&1; echo "crash exit=$?"
           grep -E "ERROR: AddressSanitizer|SUMMARY|#[0-9]+ .*(Builder|copy_into|build_sections)" crash.out | head -20
           rm -f crash.bin
