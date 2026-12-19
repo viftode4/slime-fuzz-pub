@@ -36,7 +36,7 @@ jobs:
           ASAN_OPTIONS=detect_leaks=0 ./repro_bin /bin/true > control.out 2>&1; echo "control exit=$?"; grep -E "ok|notelf|ERROR: AddressSanitizer" control.out | head -3
           echo "== crash input (expect ASan error in Builder)"
           # handle_abort=1: an abort (std::terminate) also prints the ASan stack trace
-          ASAN_OPTIONS=detect_leaks=0:handle_abort=1 ./repro_bin crash.bin > crash.out 2>&1; echo "crash exit=$?"
+          ASAN_OPTIONS=detect_leaks=0:handle_abort=1 ./repro_bin crash.bin > crash.out 2>&1 && rc=0 || rc=$?; echo "crash exit=$rc"
           head -c 4000 crash.out
           grep -E "ERROR: AddressSanitizer|SUMMARY|terminate|#[0-9]+ .*(Builder|copy_into|build_sections)" crash.out | head -20 || true
           rm -f crash.bin
